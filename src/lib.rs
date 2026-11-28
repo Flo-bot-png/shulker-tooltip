@@ -13,9 +13,13 @@
 use mod_api::{
     self, ClientHost, Host, HostBlockStates, Hooks, ItemPart, ItemStack, ItemTooltipEvent, KeyConflictContext,
     KeyRegistration, Registrar, RegistrationContext,
-    RenderTooltipTextureEvent, SettingSpec, Tag, TooltipComponentDrawEvent,
-    TooltipComponentEvent,
+    RegisterClientTooltipComponentFactoriesEvent, RenderTooltipTextureEvent, SettingKey, SettingSpec, Tag,
+    ClientTooltipComponent, DrawContext, TooltipComponent, TooltipComponentData, TooltipFont, TooltipImageEvent,
 };
+use std::sync::OnceLock;
+
+/// Die Einstellung „trigger“, wie sie beim Registrieren zurückkam.
+static TRIGGER_KEY: OnceLock<SettingKey> = OnceLock::new();
 
 /// Die Mod-ID aus `sunrise-mod.toml`.
 const MOD_ID: &str = "shulker_tooltip";
@@ -51,7 +55,7 @@ impl Hooks for Mod {
         );
 
         // Auswahl im Mod-Menü: welche Taste das Raster zeigt.
-        let _ = r.register_setting(
+        let key = r.register_setting(
             SettingSpec::choice(
                 TRIGGER,
                 "shulker_tooltip.setting.trigger",
@@ -66,6 +70,18 @@ impl Hooks for Mod {
             )
             .tooltip("shulker_tooltip.setting.trigger.tooltip"),
         );
+        if let Ok(key) = key {
+            let _ = TRIGGER_KEY.set(key);
+        }
+    }
+
+    /// Das Raster ist ein eigenes Tooltip-Bild: hier lernt das Spiel, wie es gezeichnet wird.
+    fn register_client_tooltip_component_factories(
+        &self,
+        _: &RegistrationContext,
+        event: &mut RegisterClientTooltipComponentFactoriesEvent<'_>,
+    ) {
+        event.factories.register(|data: &ShulkerGrid| data.clone());
     }
 
     /// Der Rahmen des Tooltips in der Farbe der Box, etwas heller als die Slots:
@@ -84,7 +100,8 @@ impl Hooks for Mod {
     /// Mit gedrückter Taste über einer gefüllten Shulkerbox: nur den Namen behalten,
     /// die Textliste der Items fällt weg (das Raster zeigt sie ja).
     fn item_tooltip(&self, host: &dyn ClientHost, event: &mut ItemTooltipEvent<'_>) {
-        if preview_color(host, event.stack).is_some() {
+        let Some(stack) = event.stack.project() else { return };
+        if preview_color(host, &stack).is_some() {
             event.lines.truncate(1);
         }
     }
@@ -95,52 +112,53 @@ struct ShulkerPreview;
 
 #[mod_api::sunrise_part]
 impl ItemPart for ShulkerPreview {
-    fn tooltip_component(
-        &self,
-        host: &dyn ClientHost,
-        event: &mut TooltipComponentEvent<'_>,
-    ) -> Option<[f32; 2]> {
-        // Ohne Taste oder bei leerer Box: kein Bild, Vanilla-Tooltip.
-        preview_color(host, event.stack).map(|_| grid_size())
+    /// Ohne Taste oder bei leerer Box: kein Bild, Vanilla-Tooltip. Sonst Inhalt und Farbe
+    /// mitgeben (beim Zeichnen gibt es keinen Zugriff aufs Spiel mehr).
+    fn tooltip_image(&self, host: &dyn ClientHost, event: &mut TooltipImageEvent<'_>) -> Option<TooltipComponent> {
+        let color = preview_color(host, event.stack)?;
+        Some(TooltipComponent::custom(ShulkerGrid { slots: contents(host, event.stack), color }))
+    }
+}
+
+/// Das Tooltip-Bild: die 27 Slots und die Farbe der Box.
+#[derive(Clone)]
+struct ShulkerGrid {
+    slots: [Option<ItemStack>; SLOTS],
+    color: u32,
+}
+
+impl TooltipComponentData for ShulkerGrid {}
+
+impl ClientTooltipComponent for ShulkerGrid {
+    fn height(&self, _: &dyn TooltipFont) -> i32 {
+        grid_size()[1] as i32
     }
 
-    fn tooltip_component_draw(
-        &self,
-        host: &dyn ClientHost,
-        event: &mut TooltipComponentDrawEvent<'_>,
-    ) {
-        let slots = contents(host, event.stack);
-        let host_ref: &dyn Host = host;
-        let color = box_color(host_ref, event.stack).unwrap_or(DEFAULT_COLOR);
+    fn width(&self, _: &dyn TooltipFont) -> i32 {
+        grid_size()[0] as i32
+    }
+
+    fn draw_image(&self, _: &dyn TooltipFont, x: i32, y: i32, _: i32, _: i32, draw: &mut dyn DrawContext) {
+        let color = self.color;
         let tint = 0xFF00_0000 | lighten(color);
+        let x0 = x as f32;
+        let y0 = y as f32 + TOP_PADDING;
 
-        let [x0, y0] = event.origin;
-        let y0 = y0 + TOP_PADDING;
-
-        for (index, slot) in slots.iter().enumerate() {
+        for (index, slot) in self.slots.iter().enumerate() {
             let [x, y] = slot_position(index, [x0, y0]);
 
             // Slot-Hintergrund in der Farbe der Box (Vanilla-Slot, eingefärbt).
-            let drawn = event.draw.sprite(
-                "container/slot",
-                [0.0, 0.0, SLOT, SLOT],
-                [x, y, SLOT, SLOT],
-                Some(tint),
-            );
+            let drawn = draw.sprite("container/slot", [0.0, 0.0, SLOT, SLOT], [x, y, SLOT, SLOT], Some(tint));
             if !drawn {
-                event.draw.fill([x, y, SLOT, SLOT], 0xFF00_0000 | darken(color));
-                event
-                    .draw
-                    .fill([x + 1.0, y + 1.0, SLOT - 2.0, SLOT - 2.0], tint);
+                draw.fill([x, y, SLOT, SLOT], 0xFF00_0000 | darken(color));
+                draw.fill([x + 1.0, y + 1.0, SLOT - 2.0, SLOT - 2.0], tint);
             }
 
             // Das Item mit Anzahl (die Anzahl nur ab 2, wie im Inventar).
             if let Some(stack) = slot {
                 let count = stack.count();
                 let label = (count > 1).then(|| count.to_string());
-                event
-                    .draw
-                    .gui_draw_item_with(stack, [x + 1.0, y + 1.0], label.as_deref());
+                draw.gui_draw_item_with(stack, [x + 1.0, y + 1.0], label.as_deref());
             }
         }
     }
@@ -149,26 +167,30 @@ impl ItemPart for ShulkerPreview {
 /// Ob das Raster gerade gezeigt werden soll, je nach Einstellung im Mod-Menü.
 fn show_pressed(host: &dyn ClientHost) -> bool {
     let modifiers = host.modifiers();
-    match host.setting_choice(TRIGGER).unwrap_or(0) {
+    let choice = TRIGGER_KEY.get().and_then(|k| host.setting_choice(*k).ok()).unwrap_or(0);
+    match choice {
         1 => modifiers.control(),
         2 => modifiers.shift(),
         3 => modifiers.alt(),
         4 => true,
         // 0: die Taste aus Optionen → Steuerung.
         _ => {
-            if host.is_down(MOD_ID, KEY_ID) {
+            let Ok(mapping) = host.mod_key_mapping(MOD_ID, KEY_ID) else {
+                return false;
+            };
+            if mapping.is_down(host).unwrap_or(false) {
                 return true;
             }
             // Ist sie auf Strg, Shift oder Alt gelegt, lesen wir die Modifier direkt:
             // die gehen auch zuverlässig, während das Inventar offen ist.
-            match host.mod_key(MOD_ID, KEY_ID) {
-                Some((key, _)) => modifier_key_held(
-                    &key,
+            match mapping.binding(host) {
+                Ok((key, _)) => modifier_key_held(
+                    key,
                     modifiers.control(),
                     modifiers.shift(),
                     modifiers.alt(),
                 ),
-                None => false,
+                Err(_) => false,
             }
         }
     }
@@ -215,7 +237,7 @@ const DEFAULT_COLOR: u32 = 0x97_6997;
 /// Die Farbe kommt zur Laufzeit aus dem Spiel: die Kartenfarbe (`MapColor`) des Blocks,
 /// den das Item setzt. Die Mod enthält keine eigene Farbtabelle.
 fn box_color(host: &dyn Host, stack: &ItemStack) -> Option<u32> {
-    if !stack.item().id(host).ends_with("shulker_box") {
+    if !stack.item().id(host).is_some_and(|id| id.ends_with("shulker_box")) {
         return None;
     }
     let runtime = (|| {
